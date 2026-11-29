@@ -475,6 +475,65 @@ test('6. Material source changes invalidate affected evidence and approval state
   }
 });
 
+test('Changes to shared files preserve integrated evidence but invalidate pending QA', () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'aiteam-integrated-evidence-test-'));
+  try {
+    initSession(tmpRepo, 'Integrated evidence test');
+    const sharedFile = path.join(tmpRepo, 'shared.txt');
+    fs.writeFileSync(sharedFile, 'approved version');
+    const fingerprint = computeFingerprint(tmpRepo, ['shared.txt']);
+    const integrated = [
+      { id: 'T1', status: 'qa-passed', integration: { integrated: true } },
+      { id: 'T2', status: 'qa-passed', integration: { committed: true } },
+      { id: 'T3', status: 'qa-passed', integration: { reason: 'no_changes' } },
+      { id: 'T4', status: 'integrated' },
+      { id: 'T5', status: 'completed' }
+    ].map((task) => ({
+      ...task,
+      filesChanged: ['shared.txt'],
+      qaFingerprint: fingerprint,
+      qa: { outcome: 'PASS' },
+      review: { outcome: 'PASS' }
+    }));
+    const pending = [
+      { id: 'T6', status: 'qa-passed' },
+      { id: 'T7', status: 'qa-auto-passed', integration: { integrated: true } }
+    ].map((task) => ({
+      ...task,
+      filesChanged: ['shared.txt'],
+      qaFingerprint: fingerprint,
+      qa: { outcome: 'PASS' },
+      review: { outcome: 'PASS' }
+    }));
+    const approvals = Object.fromEntries([...integrated, ...pending].map((task) => [
+      `qa:${task.id}`, { decision: 'APPROVED' }
+    ]));
+    const session = {
+      taskLedger: [...integrated, ...pending],
+      approvals,
+      completedTasks: [...integrated, ...pending].map((task) => task.id)
+    };
+    const originalIntegrated = structuredClone(integrated);
+    fs.writeFileSync(sharedFile, 'later task version');
+
+    assert.equal(checkAndInvalidateStaleTasks(tmpRepo, session), true);
+    assert.deepEqual(session.taskLedger.slice(0, 5), originalIntegrated);
+    for (const task of originalIntegrated) {
+      assert.deepEqual(session.approvals[`qa:${task.id}`], { decision: 'APPROVED' });
+      assert.ok(session.completedTasks.includes(task.id));
+    }
+    for (const task of session.taskLedger.slice(5)) {
+      assert.equal(task.status, 'needs-rework');
+      assert.equal(task.qaFingerprint, null);
+      assert.equal(session.approvals[`qa:${task.id}`], undefined);
+      assert.ok(!session.completedTasks.includes(task.id));
+    }
+    assert.equal(checkAndInvalidateStaleTasks(tmpRepo, session), false);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
 test('7. Broken or mismatched artifact references are detected and rejected', () => {
   const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'aiteam-broken-ref-test-'));
   try {

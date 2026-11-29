@@ -6,8 +6,41 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { handleToolCall } from '../src/mcp-server.mjs';
 import { stopWatcher } from '../src/watcher-discovery.mjs';
-import { offerUpgradeIfAvailable, readSession } from '../skill/lib/state-bridge.mjs';
+import { initSession, offerUpgradeIfAvailable, readSession, writeSession } from '../skill/lib/state-bridge.mjs';
+import { computeFingerprint } from '../skill/lib/fingerprint.mjs';
 import { readInstallMetadata } from '../skill/lib/upgrader.mjs';
+
+test('Status advances past integrated tasks when later work changes shared files', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiteam-mcp-integrated-test-'));
+  try {
+    const session = initSession(tmpDir, 'Shared file changes');
+    const sharedFile = path.join(tmpDir, 'shared.txt');
+    fs.writeFileSync(sharedFile, 'approved');
+    const fingerprint = computeFingerprint(tmpDir, ['shared.txt']);
+    session.currentStage = 'implementation';
+    session.taskLedger = [
+      {
+        id: 'T1', status: 'qa-passed', filesChanged: ['shared.txt'],
+        qaFingerprint: fingerprint, integration: { integrated: true }
+      },
+      { id: 'T2', status: 'planned' }
+    ];
+    session.approvals['qa:T1'] = { decision: 'APPROVED' };
+    session.completedTasks = ['T1'];
+    writeSession(tmpDir, session);
+    fs.writeFileSync(sharedFile, 'changed by later work');
+
+    const result = await handleToolCall('aiteam_status', { repository: tmpDir });
+    assert.equal(result.directive.activeTask.id, 'T2');
+    const saved = readSession(tmpDir);
+    assert.equal(saved.taskLedger[0].status, 'qa-passed');
+    assert.equal(saved.taskLedger[0].qaFingerprint, fingerprint);
+    assert.equal(saved.approvals['qa:T1'].decision, 'APPROVED');
+  } finally {
+    await stopWatcher(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test('AITeam Pure State MCP: full 9-stage setup pipeline and 4-gate task loop with hard gates', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiteam-mcp-test-'));

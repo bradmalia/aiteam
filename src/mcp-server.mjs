@@ -31,6 +31,7 @@ import {
   parseTaskLedgerMarkdown,
   writeActiveLog,
   checkAndInvalidateStaleTasks,
+  isTaskIntegrated,
   offerUpgradeIfAvailable
 } from '../skill/lib/state-bridge.mjs';
 import { performUpgrade } from '../skill/lib/upgrader.mjs';
@@ -43,14 +44,6 @@ const VERSION = PACKAGE_JSON.version || '0.7.0';
 function resolveRepo(rawRepo) {
   if (rawRepo) return path.resolve(rawRepo);
   return process.cwd();
-}
-
-function isTaskIntegrated(t) {
-  return Boolean(
-    (t.status === 'qa-passed' && (t.integration?.integrated || t.integration?.committed || t.integration?.reason === 'no_changes')) ||
-    t.status === 'integrated' ||
-    t.status === 'completed'
-  );
 }
 
 function formatLockedFindingsBanner(session) {

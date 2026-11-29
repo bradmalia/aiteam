@@ -977,12 +977,20 @@ export function readSession(repo) {
   }
 }
 
+export function isTaskIntegrated(t) {
+  return Boolean(
+    (t.status === 'qa-passed' && (t.integration?.integrated || t.integration?.committed || t.integration?.reason === 'no_changes')) ||
+    t.status === 'integrated' ||
+    t.status === 'completed'
+  );
+}
+
 export function checkAndInvalidateStaleTasks(repo, session) {
   if (!session || !Array.isArray(session.taskLedger)) return false;
   let invalidatedAny = false;
 
   session.taskLedger = session.taskLedger.map((t) => {
-    if ((t.status === 'qa-auto-passed' || t.status === 'qa-passed') && t.qaFingerprint && Array.isArray(t.filesChanged) && t.filesChanged.length > 0) {
+    if (!isTaskIntegrated(t) && (t.status === 'qa-auto-passed' || t.status === 'qa-passed') && t.qaFingerprint && Array.isArray(t.filesChanged) && t.filesChanged.length > 0) {
       const valid = verifyFingerprint(repo, t.filesChanged, t.qaFingerprint);
       if (!valid) {
         invalidatedAny = true;
@@ -1321,11 +1329,6 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
   }
 
   // Check if all tasks in ledger are QA-passed AND integrated
-  const isTaskIntegrated = (t) => Boolean(
-    (t.status === 'qa-passed' && (t.integration?.integrated || t.integration?.committed || t.integration?.reason === 'no_changes')) ||
-    t.status === 'integrated' ||
-    t.status === 'completed'
-  );
   const allTasksDone = session.taskLedger.length > 0 && session.taskLedger.every(isTaskIntegrated);
 
   if (allTasksDone && stage === 'integration') {
