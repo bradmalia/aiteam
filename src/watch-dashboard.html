@@ -505,7 +505,14 @@
     const taskClass = (status) => status === 'qa-passed' ? 'passed' : status === 'needs-rework' ? 'failed' : status === 'qa-auto-passed' || status === 'qa-awaiting-manual' ? 'waiting' : status === 'implemented' || status === 'review-passed' ? 'running' : '';
     
     const taskPhases = ['planned', 'implementation', 'code-review', 'qa', 'complete'];
-    const taskPhaseIndex = (status) => taskPhases.indexOf(status === 'implemented' ? 'code-review' : (status === 'review-passed' || status === 'qa-auto-passed') ? 'qa' : status === 'qa-passed' ? 'complete' : status === 'needs-rework' ? 'implementation' : 'planned');
+    const taskPhaseIndex = (task) => {
+      if (task.status === 'qa-passed') return taskPhases.indexOf('complete');
+      const currentPhase = session?.currentStage === 'qa-manual' ? 'qa' : session?.currentStage;
+      if (task.id === currentTaskId && taskPhases.slice(1, -1).includes(currentPhase)) {
+        return taskPhases.indexOf(currentPhase);
+      }
+      return taskPhases.indexOf(task.status === 'implemented' ? 'code-review' : (task.status === 'review-passed' || task.status === 'qa-auto-passed' || task.status === 'qa-awaiting-manual') ? 'qa' : task.status === 'needs-rework' ? 'implementation' : 'planned');
+    };
     
     // Preserve open details state across 1.5s poll re-renders
     const openSet = new Set();
@@ -515,7 +522,7 @@
     
     $('tasks').className = tasks.length ? '' : 'empty';
     $('tasks').innerHTML = tasks.map((task) => {
-      const idx = taskPhaseIndex(task.status);
+      const idx = taskPhaseIndex(task);
       const miniGate = taskPhases.slice(1).map((p, i) => {
         const stepIdx = i + 1;
         const isPassed = stepIdx < idx || (stepIdx === 4 && task.status === 'qa-passed');

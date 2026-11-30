@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import { createWatchServer } from '../src/watch-server.mjs';
 
 function temporaryWatchRepository() {
@@ -42,6 +43,70 @@ test('dashboard treats no-change tasks as integrated and has no fixed app port',
   const html = fs.readFileSync(new URL('../src/watch-dashboard.html', import.meta.url), 'utf8');
   assert.match(html, /reason === 'no_changes'/);
   assert.doesNotMatch(html, /localhost:3000/);
+});
+
+test('task breadcrumbs follow the current task through live phases', () => {
+  const html = fs.readFileSync(new URL('../src/watch-dashboard.html', import.meta.url), 'utf8');
+  const script = html.slice(html.indexOf('<script>') + '<script>'.length, html.lastIndexOf('</script>'));
+  const elements = new Map();
+  const document = {
+    addEventListener() {},
+    createElement() { return {}; },
+    querySelectorAll() { return []; },
+    getElementById(id) {
+      if (!elements.has(id)) {
+        const attrs = new Map();
+        elements.set(id, {
+          style: {}, innerHTML: '', textContent: '', scrollTop: 0,
+          getAttribute: (name) => attrs.get(name) ?? null,
+          setAttribute: (name, value) => attrs.set(name, value),
+          hasAttribute: (name) => attrs.has(name),
+          removeAttribute: (name) => attrs.delete(name)
+        });
+      }
+      return elements.get(id);
+    }
+  };
+  const context = vm.createContext({ document, setInterval() {}, fetch: () => new Promise(() => {}) });
+  vm.runInContext(script, context);
+
+  const tasks = [{ id: 'T1', status: 'planned' }, { id: 'T2', status: 'planned' }];
+  const session = { status: 'ACTIVE', currentTaskId: 'T1', currentStage: 'implementation', taskLedger: tasks };
+  const render = () => {
+    context.render({ session, repository: 'repo', activeRun: { stage: session.currentStage } });
+    return elements.get('tasks').innerHTML.split('<details class="task"').slice(1);
+  };
+  let [current, next] = render();
+  assert.match(current, /class="running">▶ implementation/);
+  assert.doesNotMatch(next, /class="running">▶/);
+
+  session.currentStage = 'code-review';
+  tasks[0].status = 'implemented';
+  [current] = render();
+  assert.match(current, /class="passed">✓ implementation/);
+  assert.match(current, /class="running">▶ code-review/);
+
+  session.currentStage = 'qa';
+  tasks[0].status = 'review-passed';
+  [current] = render();
+  assert.match(current, /class="passed">✓ code-review/);
+  assert.match(current, /class="running">▶ qa/);
+
+  session.currentStage = 'qa-manual';
+  tasks[0].status = 'qa-awaiting-manual';
+  [current] = render();
+  assert.match(current, /class="running">▶ qa/);
+
+  session.currentStage = 'implementation';
+  tasks[0].status = 'needs-rework';
+  [current] = render();
+  assert.match(current, /class="running">▶ implementation/);
+  assert.doesNotMatch(current, /class="passed">✓ code-review/);
+
+  session.currentStage = 'integration';
+  tasks[0].status = 'qa-passed';
+  [current] = render();
+  assert.match(current, /class="passed">✓ complete/);
 });
 
 test('watch server serves screenshots via /api/screenshot endpoint', async (t) => {
