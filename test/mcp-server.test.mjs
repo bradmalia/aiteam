@@ -680,3 +680,157 @@ test('AITeam Upgrader: detects GitHub update and outdated project files, upgrade
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test('AITeam Pure State MCP: rework of previously human-approved task bypasses manual QA gate and routes to integration', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiteam-mcp-rework-auto-'));
+
+  try {
+    await handleToolCall('aiteam_start', {
+      repository: tmpDir,
+      request: 'Build visual widget with rework override'
+    });
+
+    await handleToolCall('aiteam_advance', {
+      repository: tmpDir,
+      stage: 'intake',
+      outcome: 'AWAITING_USER',
+      questions: ['Which layout? (Recommended default: Grid)'],
+      summary: 'Intake interview'
+    });
+    await handleToolCall('aiteam_record_approval', {
+      repository: tmpDir,
+      gate: 'intake',
+      decision: 'approved',
+      response: 'Grid'
+    });
+
+    fs.mkdirSync(path.join(tmpDir, '.aiteam', 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, '.aiteam', 'docs', 'prd.html'), '<h1>PRD</h1>');
+    await handleToolCall('aiteam_advance', { repository: tmpDir, stage: 'intake', outcome: 'PASS', summary: 'PRD ready' });
+    await handleToolCall('aiteam_record_approval', { repository: tmpDir, gate: 'prd', decision: 'approved', response: 'ok' });
+
+    fs.writeFileSync(path.join(tmpDir, '.aiteam', 'docs', 'trd.html'), '<h1>TRD</h1>');
+    await handleToolCall('aiteam_advance', { repository: tmpDir, stage: 'architecture', outcome: 'PASS', summary: 'Arch' });
+    await handleToolCall('aiteam_advance', { repository: tmpDir, stage: 'ui-design', outcome: 'PASS', summary: 'UI' });
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'TASK_LEDGER.md'),
+      '# Task Ledger\n\n### T1: Visual widget\nObligations: rendered-checks, human-review\n- [ ] AC-1: Widget renders at 320x240\n'
+    );
+    await handleToolCall('aiteam_advance', { repository: tmpDir, stage: 'planning', ledger: 'TASK_LEDGER.md', outcome: 'PASS' });
+    await handleToolCall('aiteam_advance', { repository: tmpDir, stage: 'qa-planning', outcome: 'PASS', summary: 'QA plan' });
+    await handleToolCall('aiteam_advance', {
+      repository: tmpDir,
+      stage: 'critical-review',
+      outcome: 'PASS',
+      repairStage: 'none',
+      findings: [],
+      summary: 'Clean'
+    });
+    await handleToolCall('aiteam_record_approval', { repository: tmpDir, gate: 'trd', decision: 'approved', response: 'ok' });
+    await handleToolCall('aiteam_advance', { repository: tmpDir, stage: 'environment-readiness', outcome: 'PASS', summary: 'Ready' });
+
+    // Initial implementation -> code-review -> QA -> Human approval
+    const widgetPath = path.join(tmpDir, 'widget.js');
+    fs.writeFileSync(widgetPath, 'export const w = 320;\n');
+    await handleToolCall('aiteam_advance', {
+      repository: tmpDir,
+      stage: 'implementation',
+      taskId: 'T1',
+      outcome: 'PASS',
+      filesChanged: ['widget.js'],
+      summary: 'Implemented widget'
+    });
+    await handleToolCall('aiteam_advance', {
+      repository: tmpDir,
+      stage: 'code-review',
+      taskId: 'T1',
+      outcome: 'PASS',
+      findings: [],
+      summary: 'Clean'
+    });
+
+    fs.mkdirSync(path.join(tmpDir, 'tests', 'qa'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'tests', 'qa', 'T1.test.mjs'), 'export default true;\n');
+    const firstQaRes = await handleToolCall('aiteam_advance', {
+      repository: tmpDir,
+      stage: 'qa',
+      taskId: 'T1',
+      outcome: 'PASS_WITH_MANUAL_VALIDATION',
+      checks: [{ name: 'Rendered widget size', executionMethod: 'rendered-measurement', actual: '320x240', passed: true }],
+      manualChecks: ['Verify widget visually'],
+      summary: 'Initial QA passed'
+    });
+    assert.equal(firstQaRes.directive.status, 'GATE_BLOCKED');
+    assert.equal(firstQaRes.directive.gate, 'qa');
+
+    await handleToolCall('aiteam_record_approval', {
+      repository: tmpDir,
+      gate: 'qa',
+      taskId: 'T1',
+      decision: 'approved',
+      response: 'Verified visually'
+    });
+
+    // Trigger rework by modifying source file after human approval
+    fs.writeFileSync(widgetPath, 'export const w = 360;\n');
+    const statusAfterEdit = await handleToolCall('aiteam_status', { repository: tmpDir });
+    assert.equal(statusAfterEdit.directive.status, 'ACTIVE');
+    assert.equal(statusAfterEdit.directive.stage, 'implementation');
+    assert.equal(statusAfterEdit.directive.activeTask.status, 'needs-rework');
+    assert.equal(statusAfterEdit.directive.activeTask.previouslyHumanApproved, true);
+    assert.match(statusAfterEdit.directive.instruction, /already previously human-approved/i);
+
+    // Re-implement and pass code-review
+    await handleToolCall('aiteam_advance', {
+      repository: tmpDir,
+      stage: 'implementation',
+      taskId: 'T1',
+      outcome: 'PASS',
+      filesChanged: ['widget.js'],
+      summary: 'Reworked width to 360'
+    });
+    const reviewRes = await handleToolCall('aiteam_advance', {
+      repository: tmpDir,
+      stage: 'code-review',
+      taskId: 'T1',
+      outcome: 'PASS',
+      findings: [],
+      summary: 'Rework reviewed'
+    });
+    assert.equal(reviewRes.directive.stage, 'qa');
+    assert.match(reviewRes.directive.instruction, /manual human QA approval is overridden/i);
+
+    // Complete QA -> immediately directs integration without GATE_BLOCKED
+    const reworkQaRes = await handleToolCall('aiteam_advance', {
+      repository: tmpDir,
+      stage: 'qa',
+      taskId: 'T1',
+      outcome: 'PASS_WITH_MANUAL_VALIDATION',
+      checks: [{ name: 'Rendered widget size', executionMethod: 'rendered-measurement', actual: '360x240', passed: true }],
+      manualChecks: ['Verify widget visually'],
+      summary: 'Rework QA passed'
+    });
+
+    assert.equal(reworkQaRes.directive.status, 'ACTIVE');
+    assert.equal(reworkQaRes.directive.stage, 'integration');
+    assert.equal(reworkQaRes.directive.nextTool, 'aiteam_advance');
+    assert.match(reworkQaRes.directive.instruction, /qa-rework-auto-approved/);
+    assert.equal(reworkQaRes.session.approvals['qa:T1']?.approvedBy, 'qa-rework-auto-approved');
+    assert.equal(reworkQaRes.session.pendingUserInput, null);
+
+    // Integration completes session
+    const integrateRes = await handleToolCall('aiteam_advance', {
+      repository: tmpDir,
+      stage: 'integration',
+      taskId: 'T1',
+      outcome: 'PASS',
+      commitMessage: 'fix: rework widget width',
+      summary: 'Integrated T1'
+    });
+    assert.equal(integrateRes.directive.status, 'COMPLETE');
+  } finally {
+    await stopWatcher(tmpDir);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

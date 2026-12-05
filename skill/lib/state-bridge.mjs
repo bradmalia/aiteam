@@ -162,6 +162,26 @@ function enforceApprovals(session, stage, taskId) {
   if (missing.length) throw new Error(gateBlockMessage(stage, missing));
 }
 
+export function wasPreviouslyHumanApproved(task) {
+  if (!task || typeof task !== 'object') return false;
+  if (task.previouslyHumanApproved === true || task.humanApproval?.approved === true) return true;
+  if (Array.isArray(task.attemptHistory)) {
+    return task.attemptHistory.some(
+      (entry) => entry && entry.stage === 'qa-manual' && entry.outcome === 'PASS'
+    );
+  }
+  return false;
+}
+
+export function isTaskIntegrated(task) {
+  if (!task || typeof task !== 'object') return false;
+  return Boolean(
+    (task.status === 'qa-passed' && (task.integration?.integrated || task.integration?.committed || task.integration?.reason === 'no_changes')) ||
+    task.status === 'integrated' ||
+    task.status === 'completed'
+  );
+}
+
 /**
  * Enforces strict sequential order across the pre-implementation setup phases:
  * intake -> prd-review -> architecture -> ui-design -> planning -> qa-planning -> critical-review -> trd-review -> environment-readiness
@@ -303,6 +323,10 @@ export function determineAcceptanceObligations(taskData, repoContext = {}) {
   const obMatch = text.match(/(?:obligations?|acceptance obligations?):\s*([^\n\r]+)/i);
   if (obMatch) {
     const obList = obMatch[1].toLowerCase();
+    explicitActualInput = false;
+    explicitRenderedChecks = false;
+    explicitMotionEvidence = false;
+    explicitHumanReview = false;
     if (obList.includes('actual-input') || obList.includes('actualinput') || obList.includes('input')) explicitActualInput = true;
     if (obList.includes('rendered') || obList.includes('renderedchecks') || obList.includes('geometry')) explicitRenderedChecks = true;
     if (obList.includes('motion') || obList.includes('video') || obList.includes('motionevidence') || obList.includes('gameplay')) explicitMotionEvidence = true;
@@ -317,16 +341,18 @@ export function determineAcceptanceObligations(taskData, repoContext = {}) {
 
   // 2. Semantic evaluation based on task context and criteria
   const gameplayRegex = /\b(gameplay|motion|animation|chase|pursuit|locomotion|walk|jump|dodge|lunge|retreat|attack|velocity|physics|traversal|controller|gamepad|keyboard\s+input|actual[- ]input|flight|patrol|scuttle|frames?|fps|actor|enemy|player|sprite)\b/i;
+  const motionCaptureRegex = /\b(motion[- ]evidence|motion[- ]capture|video[- ]clip|playable[- ]gameplay|animation[- ]playback|chase[- ]encounter|cutscene|cinematic|camera[- ]tracking)\b/i;
   const visualUiRegex = /\b(ui|ux|layout|screen|dialog|hud|meter|canvas|render(ed|ing)?|viewport|visual|css|responsive|theme|palette)\b/i;
   const nonVisualRegex = /\b(backend|api|dedup|database|sql|algorithm|headless|parser|cli|documentation|docs|config|setup|script)\b/i;
 
   const isGameplay = gameplayRegex.test(text);
+  const hasMotionCaptureIntent = motionCaptureRegex.test(text);
   const isVisualUi = visualUiRegex.test(text);
   const isPureBackend = nonVisualRegex.test(text) && !isGameplay && !isVisualUi;
 
   const actualInput = explicitActualInput !== null ? explicitActualInput : (isGameplay ? true : false);
   const renderedChecks = explicitRenderedChecks !== null ? explicitRenderedChecks : (isGameplay || isVisualUi ? true : false);
-  const motionEvidence = explicitMotionEvidence !== null ? explicitMotionEvidence : (isGameplay ? true : false);
+  const motionEvidence = explicitMotionEvidence !== null ? explicitMotionEvidence : hasMotionCaptureIntent;
   const humanReview = explicitHumanReview !== null ? explicitHumanReview : ((isGameplay || isVisualUi) && !isPureBackend ? true : false);
 
   const criteriaMap = {};
@@ -351,7 +377,7 @@ export function determineAcceptanceObligations(taskData, repoContext = {}) {
       requiredMethod: method,
       actualInput: explicitActualInput !== null ? explicitActualInput : acGameplay,
       renderedChecks: explicitRenderedChecks !== null ? explicitRenderedChecks : (acGameplay || acVisual),
-      motionEvidence: explicitMotionEvidence !== null ? explicitMotionEvidence : acGameplay,
+      motionEvidence: explicitMotionEvidence !== null ? explicitMotionEvidence : motionCaptureRegex.test(ac),
       humanReview: explicitHumanReview !== null ? explicitHumanReview : (acGameplay || acVisual)
     };
   }
@@ -540,6 +566,7 @@ function validateStageCompletion(repo, session, stage, taskId, result) {
     }
 
     const task = (session.taskLedger || []).find((t) => t.id === taskId);
+    const previouslyHumanApproved = wasPreviouslyHumanApproved(task);
     // Explicit policy for legacy tasks: if obligations missing, infer from requiresManualValidation or manualChecks
     const obligations = task?.acceptanceObligations || {
       humanReview: Boolean(result.requiresManualValidation === true || (Array.isArray(result.manualChecks) && result.manualChecks.length > 0)),
@@ -549,7 +576,7 @@ function validateStageCompletion(repo, session, stage, taskId, result) {
     };
 
     // 1. Conflict check: pre-established human review / motion evidence vs empty manual checks or requiresManualValidation=false
-    if (obligations.humanReview || obligations.motionEvidence) {
+    if (!previouslyHumanApproved && (obligations.humanReview || obligations.motionEvidence)) {
       const isManualExplicitlyFalse = result.requiresManualValidation === false;
       const isManualChecksEmpty = !Array.isArray(result.manualChecks) || result.manualChecks.length === 0;
       if (outcome === 'PASS' && (isManualExplicitlyFalse || isManualChecksEmpty)) {
@@ -564,8 +591,8 @@ function validateStageCompletion(repo, session, stage, taskId, result) {
       }
     }
 
-    // 2. Motion evidence check
-    if (obligations.motionEvidence) {
+    // 2. Motion evidence check (skipped when overriding manual QA for reworked previously human-approved tasks)
+    if (!previouslyHumanApproved && obligations.motionEvidence) {
       const motionInput = result.motionEvidence || (Array.isArray(result.evidence) ? result.evidence.filter((e) => typeof e === 'string' && (/\.(?:webm|mp4|ogg|json)$/i.test(e) || e.includes('/review-assets/'))) : null);
       const motionCheck = validateMotionEvidence(repo, motionInput);
       if (!motionCheck.valid) {
@@ -744,10 +771,24 @@ export function recordApproval(repo, { gate, taskId = null, decision, response =
       if (approved) {
         t.status = 'qa-passed';
         t.completedAt = now;
+        t.staleReason = null;
+        t.reworkAutoApprove = false;
+        if (approvedBy !== 'qa-automated-bypass' && approvedBy !== 'qa-rework-auto-approved') {
+          t.previouslyHumanApproved = true;
+          t.humanApproval = {
+            approved: true,
+            approvedBy,
+            at: now,
+            response: response || ''
+          };
+        }
         if (!session.completedTasks.includes(taskId)) session.completedTasks.push(taskId);
       } else {
         t.status = 'needs-rework';
         t.qaFailure = { ...t.qaFailure, decision: 'CHANGES_REQUESTED', response, at: now };
+        if (wasPreviouslyHumanApproved(t)) {
+          t.reworkAutoApprove = true;
+        }
       }
       return t;
     });
@@ -982,6 +1023,9 @@ export function checkAndInvalidateStaleTasks(repo, session) {
   let invalidatedAny = false;
 
   session.taskLedger = session.taskLedger.map((t) => {
+    // Once a task passes Gate 4 (integration/commit), its QA fingerprint is sealed so later tasks
+    // modifying shared files do not retroactively invalidate earlier committed tasks.
+    if (isTaskIntegrated(t)) return t;
     if ((t.status === 'qa-auto-passed' || t.status === 'qa-passed') && t.qaFingerprint && Array.isArray(t.filesChanged) && t.filesChanged.length > 0) {
       const valid = verifyFingerprint(repo, t.filesChanged, t.qaFingerprint);
       if (!valid) {
@@ -990,6 +1034,9 @@ export function checkAndInvalidateStaleTasks(repo, session) {
         const reason = `AITEAM_EVIDENCE_STALE: Material source files (${t.filesChanged.join(', ')}) were modified after QA verification. Evidence and approval invalidated. Task routed back to implementation.`;
         t.status = 'needs-rework';
         t.staleReason = reason;
+        if (wasPreviouslyHumanApproved(t)) {
+          t.reworkAutoApprove = true;
+        }
         t.qaFailure = {
           decision: 'EVIDENCE_STALE',
           response: reason,
@@ -1136,7 +1183,11 @@ export function startStage(repo, stage, taskId = null, agentId = null, role = nu
   if (taskId && Array.isArray(session.taskLedger)) {
     session.taskLedger = session.taskLedger.map((t) => {
       if (t.id !== taskId) return t;
-      return { ...t, startedAt: t.startedAt || now };
+      const nextTask = { ...t, startedAt: t.startedAt || now };
+      if (stage === 'implementation' && wasPreviouslyHumanApproved(t)) {
+        nextTask.reworkAutoApprove = true;
+      }
+      return nextTask;
     });
   }
 
@@ -1171,6 +1222,7 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
   const runId = session.activeRun?.runId || `${now.replace(/[:.]/g, '-')}-${stage}`;
 
   // Handle task-specific state transitions & cryptographic fingerprint verification
+  let reworkAutoApproved = false;
   if (taskId && Array.isArray(session.taskLedger)) {
     let fingerprintError = null;
 
@@ -1188,6 +1240,9 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
       });
 
       if (stage === 'implementation') {
+        if (wasPreviouslyHumanApproved(updated)) {
+          updated.reworkAutoApprove = true;
+        }
         if (outcome === 'PASS') {
           updated.status = 'implemented';
           updated.filesChanged = result.filesChanged || updated.filesChanged || [];
@@ -1210,9 +1265,13 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
         } else {
           updated.status = 'needs-rework';
           updated['code-reviewFailure'] = result;
+          if (wasPreviouslyHumanApproved(updated)) {
+            updated.reworkAutoApprove = true;
+          }
         }
       } else if (stage === 'qa') {
         const obligations = updated.acceptanceObligations || {};
+        const previouslyHumanApproved = wasPreviouslyHumanApproved(updated);
         const hasManualChecks = Array.isArray(result.manualChecks) && result.manualChecks.length > 0;
         const requiresManual = Boolean(
           obligations.humanReview ||
@@ -1222,12 +1281,39 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
           hasManualChecks
         );
 
-        if (outcome === 'PASS' && !requiresManual) {
+        if ((outcome === 'PASS' || outcome === 'PASS_WITH_MANUAL_VALIDATION') && previouslyHumanApproved) {
+          // Rework of a previously human-approved task: override manual human approval
+          // and auto-approve once automated QA passes.
+          updated.status = 'qa-passed';
+          updated.qa = result;
+          updated.qaFailure = null;
+          updated.staleReason = null;
+          updated.reworkAutoApprove = true;
+          updated.qaFingerprint = computeFingerprint(repo, updated.filesChanged || []);
+          updated.completedAt = now;
+          if (!Array.isArray(updated.attemptHistory)) updated.attemptHistory = [];
+          updated.attemptHistory.push({ stage: 'qa-automated', at: now, outcome: 'PASS_REWORK_AUTO_APPROVED' });
+          if (!session.completedTasks.includes(taskId)) session.completedTasks.push(taskId);
+          if (!session.approvals) session.approvals = {};
+          session.approvals[`qa:${taskId}`] = {
+            gate: 'qa',
+            taskId,
+            decision: 'APPROVED',
+            approvedBy: 'qa-rework-auto-approved',
+            at: now,
+            response: 'Automatically approved: rework of previously human-approved task.'
+          };
+          if (session.pendingUserInput && session.pendingUserInput.gateId === `qa:${taskId}`) {
+            session.pendingUserInput = null;
+          }
+          reworkAutoApproved = true;
+        } else if (outcome === 'PASS' && !requiresManual) {
           // Pure automated QA pass for headless/backend task with no manual human testing needed.
           // Direct bypass to qa-passed so integration can proceed without blocking on human sign-off.
           updated.status = 'qa-passed';
           updated.qa = result;
           updated.qaFailure = null;
+          updated.staleReason = null;
           updated.qaFingerprint = computeFingerprint(repo, updated.filesChanged || []);
           updated.completedAt = now;
           if (!Array.isArray(updated.attemptHistory)) updated.attemptHistory = [];
@@ -1248,12 +1334,16 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
           updated.status = 'qa-auto-passed';
           updated.qa = result;
           updated.qaFailure = null;
+          updated.staleReason = null;
           updated.qaFingerprint = computeFingerprint(repo, updated.filesChanged || []);
           if (!Array.isArray(updated.attemptHistory)) updated.attemptHistory = [];
           updated.attemptHistory.push({ stage: 'qa-automated', at: now, outcome: 'PASS_AWAITING_HUMAN' });
         } else {
           updated.status = 'needs-rework';
           updated.qaFailure = result;
+          if (previouslyHumanApproved) {
+            updated.reworkAutoApprove = true;
+          }
         }
       } else if (stage === 'integration') {
         if (outcome === 'PASS') {
@@ -1263,6 +1353,9 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
             if (!valid) {
               updated.status = 'needs-rework';
               updated.integration = null;
+              if (wasPreviouslyHumanApproved(updated)) {
+                updated.reworkAutoApprove = true;
+              }
               if (session.approvals) delete session.approvals[`qa:${taskId}`];
               fingerprintError = new Error(
                 `AITEAM_FINGERPRINT_MISMATCH: Files for task "${taskId}" (${filesToVerify.join(', ')}) were modified after QA approval! Approval invalidated and task routed back to "needs-rework".`
@@ -1283,6 +1376,9 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
         } else {
           updated.status = 'needs-rework';
           updated.integration = null;
+          if (wasPreviouslyHumanApproved(updated)) {
+            updated.reworkAutoApprove = true;
+          }
         }
       }
 
@@ -1321,11 +1417,6 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
   }
 
   // Check if all tasks in ledger are QA-passed AND integrated
-  const isTaskIntegrated = (t) => Boolean(
-    (t.status === 'qa-passed' && (t.integration?.integrated || t.integration?.committed || t.integration?.reason === 'no_changes')) ||
-    t.status === 'integrated' ||
-    t.status === 'completed'
-  );
   const allTasksDone = session.taskLedger.length > 0 && session.taskLedger.every(isTaskIntegrated);
 
   if (allTasksDone && stage === 'integration') {
@@ -1422,6 +1513,24 @@ export function completeStage(repo, stage, taskId = null, result = {}) {
   syncActiveRunForSession(session, now);
   writeSession(repo, session);
 
+  if (reworkAutoApproved) {
+    appendEvent(repo, {
+      type: 'approval_gate_decided',
+      gate: 'qa',
+      gateId: `qa:${taskId}`,
+      taskId,
+      decision: 'APPROVED',
+      approvedBy: 'qa-rework-auto-approved',
+      reason: 'previously_human_approved_rework',
+      at: now
+    });
+    writeActiveLog(
+      repo,
+      `✓ Auto-approved QA gate for reworked task ${taskId} (previously human-approved; manual approval overridden).`,
+      'qa'
+    );
+  }
+
   appendEvent(repo, {
     type: 'workflow_stage_result',
     stage,
@@ -1494,6 +1603,9 @@ export function updateTaskLedger(repo, tasks) {
       if (existing.filesChanged) taskObj.filesChanged = existing.filesChanged;
       if (existing.qaFingerprint) taskObj.qaFingerprint = existing.qaFingerprint;
       if (existing.attemptHistory) taskObj.attemptHistory = existing.attemptHistory;
+      if (existing.previouslyHumanApproved) taskObj.previouslyHumanApproved = existing.previouslyHumanApproved;
+      if (existing.humanApproval) taskObj.humanApproval = existing.humanApproval;
+      if (existing.reworkAutoApprove) taskObj.reworkAutoApprove = existing.reworkAutoApprove;
     }
     return taskObj;
   });
@@ -1533,8 +1645,74 @@ export async function waitForApproval(repo, { gate, taskId = null, pollMs = 750,
   }
   const gateId = taskId ? `${gate}:${taskId}` : gate;
 
-  // If the gate isn't already decided and isn't currently open on pendingUserInput, open it so the Watcher UI displays the buttons
+  // Check staleness before opening or auto-approving a gate
+  if (checkAndInvalidateStaleTasks(repo, session)) {
+    writeSession(repo, session);
+    if (gateId.startsWith('qa:') && gateId === `qa:${taskId}`) {
+      throw new Error(`AITEAM_EVIDENCE_STALE: Source files modified while waiting for approval on gate "${gateId}". Verification invalidated.`);
+    }
+  }
+
+  // If the gate isn't already decided, auto-approve reworked tasks that were previously human-approved
   const existingApproval = session.approvals?.[gateId];
+  if (!existingApproval && gate === 'qa' && taskId) {
+    const task = (session.taskLedger || []).find((t) => t.id === taskId);
+    if (task && task.status === 'qa-auto-passed' && wasPreviouslyHumanApproved(task)) {
+      if (task.qaFingerprint && Array.isArray(task.filesChanged) && task.filesChanged.length > 0) {
+        const valid = verifyFingerprint(repo, task.filesChanged, task.qaFingerprint);
+        if (!valid) {
+          throw new Error(
+            `AITEAM_EVIDENCE_STALE: Source files (${task.filesChanged.join(', ')}) were modified after QA verification. Approval invalidated; re-verification required.`
+          );
+        }
+      }
+      const now = new Date().toISOString();
+      task.status = 'qa-passed';
+      task.completedAt = now;
+      task.staleReason = null;
+      task.reworkAutoApprove = true;
+      if (!Array.isArray(task.attemptHistory)) task.attemptHistory = [];
+      task.attemptHistory.push({ stage: 'qa-automated', at: now, outcome: 'PASS_REWORK_AUTO_APPROVED' });
+      if (!Array.isArray(session.completedTasks)) session.completedTasks = [];
+      if (!session.completedTasks.includes(taskId)) session.completedTasks.push(taskId);
+      if (!session.approvals) session.approvals = {};
+      const autoApproval = {
+        gate: 'qa',
+        taskId,
+        decision: 'APPROVED',
+        approvedBy: 'qa-rework-auto-approved',
+        at: now,
+        response: 'Automatically approved: rework of previously human-approved task.'
+      };
+      session.approvals[gateId] = autoApproval;
+      if (session.pendingUserInput && session.pendingUserInput.gateId === gateId) {
+        session.pendingUserInput = null;
+      }
+      session.currentStage = 'integration';
+      session.currentTaskId = taskId;
+      session.activeRun = null;
+      syncActiveRunForSession(session, now);
+      writeSession(repo, session);
+      appendEvent(repo, {
+        type: 'approval_gate_decided',
+        gate: 'qa',
+        gateId,
+        taskId,
+        decision: 'APPROVED',
+        approvedBy: 'qa-rework-auto-approved',
+        reason: 'previously_human_approved_rework',
+        at: now
+      });
+      writeActiveLog(
+        repo,
+        `✓ Auto-approved QA gate for reworked task ${taskId} (previously human-approved; manual approval overridden).`,
+        'coordinator'
+      );
+      return { session, approval: autoApproval };
+    }
+  }
+
+  // If the gate isn't already decided and isn't currently open on pendingUserInput, open it so the Watcher UI displays the buttons
   if (!existingApproval && (!session.pendingUserInput || session.pendingUserInput.gateId !== gateId || session.pendingUserInput.response !== null)) {
     const doc = gate === 'prd' ? '.aiteam/docs/prd.html' : gate === 'trd' ? '.aiteam/docs/trd.html' : null;
     openGate(repo, { gate, taskId, kind: gate === 'qa' ? 'qa-manual' : gate, doc });

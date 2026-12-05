@@ -31,7 +31,8 @@ import {
   parseTaskLedgerMarkdown,
   writeActiveLog,
   checkAndInvalidateStaleTasks,
-  offerUpgradeIfAvailable
+  offerUpgradeIfAvailable,
+  wasPreviouslyHumanApproved
 } from '../skill/lib/state-bridge.mjs';
 import { performUpgrade } from '../skill/lib/upgrader.mjs';
 
@@ -277,9 +278,14 @@ function getDirective(session, repo, watchUrl = null) {
   let contract = 'skill/contracts/programmer.md';
   let instruction = `Implement task ${nextTask.id} (${nextTask.title || ''}) per skill/contracts/programmer.md. Verify acceptance criteria, run unit tests, and call aiteam_advance with stage="implementation", taskId="${nextTask.id}", filesChanged=[...], and summary.`;
 
+  const previouslyHumanApproved = wasPreviouslyHumanApproved(nextTask);
+
   if (nextTask.status === 'needs-rework') {
     const failureNote = nextTask.qaFailure?.response || nextTask.qaFailure?.summary || nextTask['code-reviewFailure']?.summary || '';
-    instruction = `Task ${nextTask.id} (${nextTask.title || ''}) FAILED review/QA and needs rework. Feedback: "${failureNote || 'Fix issues noted during verification'}". Address root causes, verify unit tests, and call aiteam_advance with stage="implementation", taskId="${nextTask.id}", filesChanged=[...].`;
+    const reworkBypassNote = previouslyHumanApproved
+      ? ' Note: This task was already previously human-approved, so manual QA approval is overridden and will automatically approve once rework passes code-review and automated QA.'
+      : '';
+    instruction = `Task ${nextTask.id} (${nextTask.title || ''}) FAILED review/QA and needs rework. Feedback: "${failureNote || 'Fix issues noted during verification'}". Address root causes, verify unit tests, and call aiteam_advance with stage="implementation", taskId="${nextTask.id}", filesChanged=[...].${reworkBypassNote}`;
   } else if (nextTask.status === 'implemented') {
     taskStage = 'code-review';
     taskRole = 'code-reviewer';
@@ -293,10 +299,13 @@ function getDirective(session, repo, watchUrl = null) {
     const obNotes = [];
     if (obligations.actualInput) obNotes.push('actual-input execution');
     if (obligations.renderedChecks) obNotes.push('rendered-property measurements');
-    if (obligations.motionEvidence) obNotes.push('native motion capture evidence (.webm/frame sequence)');
-    if (obligations.humanReview) obNotes.push('human visual review gate');
+    if (obligations.motionEvidence && !previouslyHumanApproved) obNotes.push('native motion capture evidence (.webm/frame sequence)');
+    if (obligations.humanReview && !previouslyHumanApproved) obNotes.push('human visual review gate');
     const obString = obNotes.length ? ` Required acceptance obligations: [${obNotes.join(', ')}].` : '';
-    instruction = `Spawn an isolated QA Engineer subagent (skill/contracts/qa.md) to author and execute dedicated black-box tests in tests/qa/${nextTask.id}.test.* covering ${nextTask.id}.${obString} Call aiteam_advance with stage="qa", taskId="${nextTask.id}", outcome="PASS"|"FAIL", checks=[...], and any required motion/visual evidence.`;
+    const reworkAutoNote = previouslyHumanApproved
+      ? ' Note: This task was already previously human-approved, so manual human QA approval is overridden and will automatically approve once automated QA passes (do not stop for human sign-off).'
+      : '';
+    instruction = `Spawn an isolated QA Engineer subagent (skill/contracts/qa.md) to author and execute dedicated black-box tests in tests/qa/${nextTask.id}.test.* covering ${nextTask.id}.${obString}${reworkAutoNote} Call aiteam_advance with stage="qa", taskId="${nextTask.id}", outcome="PASS"|"FAIL", checks=[...], and any required motion/visual evidence.`;
   } else if (nextTask.status === 'qa-auto-passed') {
     return {
       status: 'GATE_BLOCKED',
@@ -309,10 +318,12 @@ function getDirective(session, repo, watchUrl = null) {
     taskStage = 'integration';
     taskRole = 'maintainer';
     contract = 'skill/contracts/maintainer.md';
-    const isAutoBypass = session.approvals?.[`qa:${nextTask.id}`]?.approvedBy === 'qa-automated-bypass';
-    const bypassNote = isAutoBypass
+    const approvedBy = session.approvals?.[`qa:${nextTask.id}`]?.approvedBy;
+    const bypassNote = approvedBy === 'qa-automated-bypass'
       ? `Automated QA passed with zero manual checks (qa-automated-bypass: no human QA gate required — do NOT stop or prompt the user for sign-off; proceed immediately). `
-      : '';
+      : approvedBy === 'qa-rework-auto-approved'
+        ? `Rework of previously human-approved task passed automated QA (qa-rework-auto-approved: manual human approval overridden — do NOT stop or prompt the user for sign-off; proceed immediately). `
+        : '';
     instruction = `${bypassNote}Execute Maintainer Git integration (skill/contracts/maintainer.md) for ${nextTask.id}: verify unchanged SHA-256 fingerprint, stage ONLY [${(nextTask.filesChanged || []).join(', ')}], create a conventional git commit, and call aiteam_advance with stage="integration", taskId="${nextTask.id}", outcome="PASS".`;
   }
 
@@ -326,7 +337,8 @@ function getDirective(session, repo, watchUrl = null) {
       status: nextTask.status,
       description: nextTask.description,
       acceptanceCriteria: nextTask.acceptanceCriteria,
-      filesChanged: nextTask.filesChanged || []
+      filesChanged: nextTask.filesChanged || [],
+      previouslyHumanApproved
     },
     contractFile: contract,
     instruction,
@@ -566,13 +578,18 @@ export async function handleToolCall(name, args = {}) {
     });
     const directive = getDirective(session, repo, watchUrl);
 
+    const gateSummary = approval.approvedBy === 'qa-rework-auto-approved'
+      ? `✅ Watcher Portal Gate [${approval.gate}${approval.taskId ? ':' + approval.taskId : ''}] automatically approved (rework of previously human-approved task): ${approval.decision}`
+      : `✅ Watcher Portal Gate [${approval.gate}${approval.taskId ? ':' + approval.taskId : ''}] decided by human: ${approval.decision}`;
+    const noteLabel = approval.approvedBy === 'qa-rework-auto-approved' ? '💬 Note' : '💬 Human Notes';
+
     return {
       content: [
         {
           type: 'text',
           text: [
-            `✅ Watcher Portal Gate [${approval.gate}${approval.taskId ? ':' + approval.taskId : ''}] decided by human: ${approval.decision}`,
-            approval.response ? `💬 Human Notes: "${approval.response}"` : '',
+            gateSummary,
+            approval.response ? `${noteLabel}: "${approval.response}"` : '',
             `📊 Live Dashboard: ${watchUrl}`,
             '',
             `👉 NEXT DIRECTIVE:`,

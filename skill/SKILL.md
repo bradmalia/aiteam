@@ -150,6 +150,7 @@ For each task in `TASK_LEDGER.md`, execute these 4 gates in strict sequential or
   - Test user-observable behavior and verify zero cross-task regressions.
 - **State Update**:
   - **Headless / Backend Tasks (No Manual Human Validation)**: If `outcome: "PASS"` and there are no manual verification checks (`manualChecks: []`), the state engine automatically promotes the task to `qa-passed`, records an automated bypass approval, and routes directly to Gate 4 (Git Integration) without blocking on human sign-off.
+  - **Rework of Previously Human-Approved Tasks (`qa-rework-auto-approved`)**: When rework is initiated for a task that was already previously human-approved, manual human QA approval is overridden: once automated QA passes, the state engine automatically promotes the task to `qa-passed`, records `approvedBy: "qa-rework-auto-approved"`, and routes directly to Gate 4 (Git Integration) without opening a manual QA gate.
   - **UI / User-Facing Tasks (Manual Verification Required)**: If `outcome: "PASS_WITH_MANUAL_VALIDATION"` or `manualChecks` has steps (or `requiresManualValidation: true`), the task is held in `qa-auto-passed` and opens the human QA sign-off gate.
   ```bash
   node /home/brad/aiteam/skill/lib/state-bridge.mjs stage-complete --repo "$PWD" --stage qa --taskId "<task-id>" --result '<json-result>'
