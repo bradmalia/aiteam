@@ -87,6 +87,36 @@
   const $ = (id) => document.getElementById(id);
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const formatDuration = (seconds) => seconds == null ? '—' : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2,'0')}s`;
+  function formatLocalTimestamp(isoString) {
+    const d = new Date(isoString);
+    if (Number.isNaN(d.getTime())) return isoString;
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true
+    });
+  }
+  function formatLocalTime(isoOrDate) {
+    const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+    if (Number.isNaN(d.getTime())) return String(isoOrDate ?? '');
+    return d.toLocaleTimeString(undefined, {
+      hour: 'numeric',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true
+    });
+  }
+  function formatActivityLog(text) {
+    if (!text) return '';
+    return String(text).replace(
+      /^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\]/gm,
+      (match, iso) => `[${formatLocalTimestamp(iso)}]`
+    );
+  }
+  let lastRenderedRawLog = null;
   let isExpanded = false;
   let liveLogUserScrolledUp = false;
   
@@ -637,6 +667,7 @@
     const isManualPending = session?.pendingUserInput?.response == null && session?.pendingUserInput?.kind === 'qa-manual';
     
     if (isManualPending) {
+      lastRenderedRawLog = null;
       $('liveActivityPanel').hidden = false;
       $('liveAgentTag').textContent = `[⚠️ ACTION REQUIRED: Human Manual Review]`;
       $('liveAgentTag').style.color = 'var(--amber)';
@@ -715,16 +746,19 @@
       if (liveLogEl.hasAttribute('data-mode-key')) {
         liveLogEl.removeAttribute('data-mode-key');
         liveLogUserScrolledUp = false;
+        lastRenderedRawLog = null;
       }
       const isInitial = !liveLogEl.hasAttribute('data-has-rendered');
-      if (liveLogEl.textContent !== data.activeLogTail) {
-        liveLogEl.innerHTML = renderText(data.activeLogTail);
+      if (lastRenderedRawLog !== data.activeLogTail) {
+        liveLogEl.innerHTML = renderText(formatActivityLog(data.activeLogTail));
+        lastRenderedRawLog = data.activeLogTail;
         liveLogEl.setAttribute('data-has-rendered', 'true');
         if (isInitial || !liveLogUserScrolledUp) {
           liveLogEl.scrollTop = liveLogEl.scrollHeight;
         }
       }
     } else {
+      lastRenderedRawLog = null;
       $('liveActivityPanel').hidden = true;
     }
     
@@ -768,10 +802,8 @@
       details += `</table>`;
       let localTime = '';
       if (event.at) {
-        try {
-          const d = new Date(event.at);
-          localTime = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true });
-        } catch { localTime = esc(event.at); }
+        const formatted = formatLocalTime(event.at);
+        localTime = formatted === String(event.at) ? esc(event.at) : formatted;
       }
       return `<details class="event" data-id="${esc(eventId)}"${isOpen}><summary><span class="event-time">${localTime} <span class="event-type">${esc(type)}</span></span> ${badge}${renderText(summaryText)}</summary>${details}</details>`;
     }).join('') || 'No events yet.';
@@ -780,7 +812,7 @@
       container.scrollTop = prevScrollTop;
     }
     
-    $('refresh').textContent = `Updated ${new Date().toLocaleTimeString()} · refreshes every 1.5s`;
+    $('refresh').textContent = `Updated ${formatLocalTime(new Date())} · refreshes every 1.5s`;
   }
 
   function toggleExpandLive() {
@@ -831,6 +863,36 @@
   ` + '<' + `script>
     let userScrolledUp = false;
     let isInitial = true;
+    let lastRawLog = null;
+    function formatLocalTimestamp(isoString) {
+      const d = new Date(isoString);
+      if (Number.isNaN(d.getTime())) return isoString;
+      return d.toLocaleString(undefined, {
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true
+      });
+    }
+    function formatLocalTime(isoOrDate) {
+      const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+      if (Number.isNaN(d.getTime())) return String(isoOrDate ?? '');
+      return d.toLocaleTimeString(undefined, {
+        hour: 'numeric',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true
+      });
+    }
+    function formatActivityLog(text) {
+      if (!text) return '';
+      return String(text).replace(
+        /^\\[(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2}))\\]/gm,
+        function(match, iso) { return '[' + formatLocalTimestamp(iso) + ']'; }
+      );
+    }
     window.addEventListener('scroll', () => {
       const atBottom = (window.innerHeight + window.scrollY) >= (document.body.offsetHeight - 50);
       userScrolledUp = !atBottom;
@@ -846,14 +908,15 @@
         const agentName = data.activeRun ? (data.activeRun.role || data.activeRun.agentId) : 'idle';
         
         document.title = '[' + repoName + '] ' + agentName + ' — Live Activity';
-        time.textContent = 'Updated ' + new Date().toLocaleTimeString();
+        time.textContent = 'Updated ' + formatLocalTime(new Date());
         if (data.activeRun) {
           tag.textContent = '[' + repoName + '] · [' + (data.activeRun.role || data.activeRun.agentId) + ' · ' + (data.activeRun.stage || '') + ']';
         } else {
           tag.textContent = '[' + repoName + '] · [idle]';
         }
-        if (data.activeLogTail) {
-          log.textContent = data.activeLogTail;
+        if (data.activeLogTail && lastRawLog !== data.activeLogTail) {
+          log.textContent = formatActivityLog(data.activeLogTail);
+          lastRawLog = data.activeLogTail;
           if (isInitial || !userScrolledUp) {
             window.scrollTo(0, document.body.scrollHeight);
             isInitial = false;

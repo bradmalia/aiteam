@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { chromium } from '@playwright/test';
 import { createWatchServer } from '../src/watch-server.mjs';
 
 function temporaryWatchRepository() {
@@ -137,4 +138,122 @@ test('review assets reject missing files, unsupported formats, traversal and sym
   ]) assert.equal((await fetch(`${origin}/review-assets/${resource}`)).status, status, resource);
   assert.equal((await fetch(`${origin}/review-assets/T1/missing.json`, { method:'POST' })).status, 405);
   assert.equal(fs.readFileSync(path.join(repo, '.aiteam', 'session.json'), 'utf8'), before);
+});
+
+test('watch server event fallback emits ISO timestamps for client-side localization', async (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'aiteam-watch-events-'));
+  fs.mkdirSync(path.join(repo, '.aiteam', 'runs'), { recursive: true });
+  const createdAt = '2026-12-07T20:00:00.000Z';
+  const eventAt = '2026-12-07T21:02:10.822Z';
+  fs.writeFileSync(path.join(repo, '.aiteam', 'session.json'), JSON.stringify({
+    status: 'ACTIVE',
+    createdAt,
+    updatedAt: eventAt,
+    currentStage: 'implementation',
+    stageEvidence: {}
+  }));
+  fs.writeFileSync(path.join(repo, '.aiteam', 'events.jsonl'), JSON.stringify({
+    at: eventAt,
+    type: 'stage_started',
+    stage: 'implementation',
+    taskId: 'T1',
+    summary: 'Started task T1'
+  }) + '\n');
+
+  const server = createWatchServer({ repo, port: 0, host: '127.0.0.1' });
+  t.after(() => { server.close(); fs.rmSync(repo, { recursive: true, force: true }); });
+  await new Promise((resolve, reject) => {
+    server.once('listening', resolve);
+    server.once('error', reject);
+  });
+  const { port } = server.address();
+  const response = await fetch(`http://127.0.0.1:${port}/api/state`);
+  assert.equal(response.status, 200);
+  const state = await response.json();
+  assert.equal(state.activeLogTail, `[${eventAt}] [implementation · T1] Started task T1`);
+});
+
+test('dashboard formats Live Specialist Activity and pop-out timestamps in local timezone AM/PM', async (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'aiteam-watch-tz-'));
+  fs.mkdirSync(path.join(repo, '.aiteam', 'runs'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.aiteam', 'session.json'), JSON.stringify({
+    status: 'ACTIVE',
+    createdAt: '2026-12-07T20:00:00.000Z',
+    updatedAt: '2026-12-08T06:05:00.000Z',
+    currentStage: 'implementation',
+    activeRun: {
+      agentId: 'implementation',
+      role: 'implementation',
+      stage: 'implementation',
+      startedAt: '2026-12-07T21:00:00.000Z'
+    },
+    stageEvidence: {}
+  }));
+  fs.writeFileSync(path.join(repo, '.aiteam', 'runs', 'active.log'), [
+    '[2026-12-07T21:02:10.822Z] 💻 run_shell_command: echo hello',
+    '[2026-12-08T05:22:09.637Z] 💬 Hi! Inline timestamp 2026-12-07T21:00:00.000Z should stay untouched',
+    '[2026-12-08T06:05:00.000Z] ✓ T15 QA complete'
+  ].join('\n') + '\n');
+
+  const server = createWatchServer({ repo, port: 0, host: '127.0.0.1' });
+  let browser = null;
+  t.after(async () => {
+    if (browser) await browser.close();
+    server.closeAllConnections?.();
+    server.close();
+    fs.rmSync(repo, { recursive: true, force: true });
+  });
+
+  if (!server.listening) {
+    await new Promise((resolve, reject) => {
+      server.once('listening', resolve);
+      server.once('error', reject);
+    });
+  }
+  browser = await chromium.launch({ headless: true });
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const context = await browser.newContext({ timezoneId: 'America/Chicago', locale: 'en-US' });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(err));
+
+  await page.goto(origin, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => {
+    const el = document.getElementById('liveLog');
+    return el && el.textContent.includes('run_shell_command');
+  });
+
+  const liveText = await page.locator('#liveLog').innerText();
+  assert.match(liveText, /\[Dec 7, 3:02:10 PM\]/);
+  assert.match(liveText, /\[Dec 7, 11:22:09 PM\]/);
+  assert.match(liveText, /\[Dec 8, 12:05:00 AM\]/);
+  assert.doesNotMatch(liveText, /^\[2026-/m);
+  assert.match(liveText, /2026-12-07T21:00:00\.000Z/);
+
+  const refreshText = await page.locator('#refresh').innerText();
+  assert.match(refreshText, /\b(AM|PM)\b/);
+
+  const [popup] = await Promise.all([
+    page.waitForEvent('popup'),
+    page.locator('#popoutBtn').click()
+  ]);
+  const popupErrors = [];
+  popup.on('pageerror', (err) => popupErrors.push(err));
+
+  await popup.waitForFunction(() => {
+    const el = document.getElementById('popoutLog');
+    return el && el.textContent.includes('run_shell_command');
+  });
+
+  const popoutText = await popup.locator('#popoutLog').innerText();
+  assert.match(popoutText, /\[Dec 7, 3:02:10 PM\]/);
+  assert.match(popoutText, /\[Dec 7, 11:22:09 PM\]/);
+  assert.match(popoutText, /\[Dec 8, 12:05:00 AM\]/);
+  assert.doesNotMatch(popoutText, /^\[2026-/m);
+  assert.match(popoutText, /2026-12-07T21:00:00\.000Z/);
+
+  const popoutTime = await popup.locator('#popoutTime').innerText();
+  assert.match(popoutTime, /\b(AM|PM)\b/);
+  assert.deepEqual(pageErrors, []);
+  assert.deepEqual(popupErrors, []);
 });

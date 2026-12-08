@@ -388,10 +388,10 @@ function snapshot(repo) {
     if (!activeLogTail && events.length) {
       const recent = events.slice(-8).reverse();
       const eventLines = recent.map((e) => {
-        const time = e.at ? new Date(e.at).toLocaleTimeString() : '';
+        const timePrefix = e.at ? `[${e.at}]` : '';
         const desc = e.summary || e.responseSummary || e.outcome || e.type || '';
         const stageInfo = e.stage ? ` [${e.stage}${e.taskId ? ` · ${e.taskId}` : ''}]` : '';
-        return `[${time}]${stageInfo} ${desc}`;
+        return `${timePrefix}${stageInfo} ${desc}`.trim();
       });
       activeLogTail = eventLines.join('\n');
     }
